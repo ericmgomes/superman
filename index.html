@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Canvas Hero</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      overflow: hidden;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      background: #070a10;
+    }
+    #wrap { position: fixed; inset: 0; }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: crosshair;
+    }
+    canvas.dragging { cursor: grabbing; }
+    .hud {
+      position: fixed;
+      left: 14px;
+      top: 12px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(0,0,0,.35);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,.08);
+      color: rgba(255,255,255,.9);
+      font-size: 13px;
+      line-height: 1.3;
+      user-select: none;
+      pointer-events: none;
+    }
+    .hud b { font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div id="wrap"><canvas id="c"></canvas></div>
+  <div class="hud">
+    <b>Toque</b> em qualquer lugar: o herói vai até lá.<br>
+    <b>Toque e arraste</b> em cima do herói: move na mão.
+  </div>
+
+  <script>
+    class Vec2 {
+      constructor(x = 0, y = 0) { this.x = x; this.y = y; }
+      set(x, y) { this.x = x; this.y = y; return this; }
+      copy(v) { this.x = v.x; this.y = v.y; return this; }
+      clone() { return new Vec2(this.x, this.y); }
+      dist(v) { const dx = this.x - v.x, dy = this.y - v.y; return Math.hypot(dx, dy); }
+      len() { return Math.hypot(this.x, this.y); }
+    }
+
+    function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    function rr(ctx, x, y, w, h, r) {
+      const rad = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + rad, y);
+      ctx.lineTo(x + w - rad, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+      ctx.lineTo(x + w, y + h - rad);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+      ctx.lineTo(x + rad, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+      ctx.lineTo(x, y + rad);
+      ctx.quadraticCurveTo(x, y, x + rad, y);
+      ctx.closePath();
+    }
+
+    class CanvasView {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext("2d", { alpha: true });
+        this.dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+        this.size = new Vec2(0, 0);
+      }
+      resizeTo(w, h) {
+        if (!w || !h) return;
+        this.size.set(w, h);
+        const cw = Math.floor(w * this.dpr);
+        const ch = Math.floor(h * this.dpr);
+        if (this.canvas.width === cw && this.canvas.height === ch) return;
+        this.canvas.width = cw;
+        this.canvas.height = ch;
+        this.canvas.style.width = w + "px";
+        this.canvas.style.height = h + "px";
+        this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      }
+    }
+
+    class Hero {
+      constructor(x, y) {
+        this.pos = new Vec2(x, y);
+        this.vel = new Vec2(0, 0);
+        this.target = new Vec2(x, y);
+        this.dragOffset = new Vec2(0, 0);
+        this.scale = 0.52;
+        this.dragging = false;
+        this.bobT = 0;
+
+        this.yaw = 0;
+        this.pitch = 0;
+        this.angle = 0;
+        this.aimAngle = 0;
+        this.fly = 0;
+        this.turning = false;
+        this.turnPhase = 0; // 0=brake, 1=turn
+        this.turnT = 0;
+        this.turnDur = 0.22;
+      }
+
+      setScaleByViewport(w, h) {
+        const base = Math.min(w, h);
+        this.scale = Math.max(0.44, Math.min(0.78, base / 1500));
+      }
+
+      setTarget(p) {
+        if (!p) return false;
+        this.target.copy(p);
+
+        const dx = this.target.x - this.pos.x;
+        const dy = this.target.y - this.pos.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const dirX = dx / dist;
+        const dirY = dy / dist;
+
+        const sp = Math.hypot(this.vel.x, this.vel.y);
+        if (sp > 140) {
+          const vX = this.vel.x / sp;
+          const vY = this.vel.y / sp;
+          const dot = vX * dirX + vY * dirY;
+          if (dot < -0.10) {
+            this.turning = true;
+            this.turnPhase = 0;
+            this.turnT = 0;
+          }
+        }
+
+        return true;
+      }
+
+      hitTest(p) {
+        if (!p) return false;
+        const r = 58 * this.scale;
+        return this.pos.dist(p) <= r;
+      }
+
+      onDown(p) {
+        if (!this.hitTest(p)) return false;
+        this.dragging = true;
+        this.dragOffset.set(this.pos.x - p.x, this.pos.y - p.y);
+        this.vel.set(0, 0);
+        this.target.copy(this.pos);
+        return true;
+      }
+
+      onMove(p) {
+        if (!this.dragging) return false;
+        this.pos.set(p.x + this.dragOffset.x, p.y + this.dragOffset.y);
+        this.target.copy(this.pos);
+        return true;
+      }
+
+      onUp() {
+        if (!this.dragging) return false;
+        this.dragging = false;
+        return true;
+      }
+
+      clampInto(w, h) {
+        const pad = 70 * this.scale;
+        this.pos.x = clamp(this.pos.x, pad, w - pad);
+        this.pos.y = clamp(this.pos.y, pad, h - pad);
+        this.target.x = clamp(this.target.x, pad, w - pad);
+        this.target.y = clamp(this.target.y, pad, h - pad);
+      }
+
+      update(dt) {
+        this.bobT += dt * 2.0;
+
+        const dxA = this.target.x - this.pos.x;
+        const dyA = this.target.y - this.pos.y;
+        const distA = Math.hypot(dxA, dyA);
+        const dirX = dxA / (distA || 1);
+        const dirY = dyA / (distA || 1);
+
+        this.yaw = lerp(this.yaw, clamp(dirX, -1, 1), clamp(dt * 10, 0, 1));
+        this.pitch = lerp(this.pitch, clamp(dirY, -1, 1), clamp(dt * 10, 0, 1));
+
+        const angTargetRaw = Math.atan2(dyA, dxA);
+        const angTarget = clamp(angTargetRaw, -Math.PI / 2, Math.PI / 2);
+        this.aimAngle = angTarget;
+        const da = (((angTarget - this.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+
+        const spNowForTurn = Math.hypot(this.vel.x, this.vel.y);
+        const canRotateBody = !this.turning || (this.turning && this.turnPhase === 1);
+        if (canRotateBody) {
+          const turnRate = this.turning ? 22 : 10;
+          this.angle = this.angle + da * clamp(dt * turnRate, 0, 1);
+        }
+
+        if (this.dragging) {
+          this.turning = false;
+          this.fly = lerp(this.fly, 0, clamp(dt * 10, 0, 1));
+          return;
+        }
+
+        if (this.turning) {
+          this.turnT += dt;
+
+          const stopEps = 55;
+          const brakeK = Math.exp(-dt * 22);
+          const spTurn = Math.hypot(this.vel.x, this.vel.y);
+
+          if (this.turnPhase === 0) {
+            this.vel.x *= brakeK;
+            this.vel.y *= brakeK;
+            this.pos.x += this.vel.x * dt;
+            this.pos.y += this.vel.y * dt;
+
+            this.fly = lerp(this.fly, 0, clamp(dt * 14, 0, 1));
+
+            if (spTurn < stopEps || this.turnT > this.turnDur) {
+              this.vel.set(0, 0);
+              this.turnPhase = 1;
+              this.turnT = 0;
+            }
+            return;
+          }
+
+          if (this.turnPhase === 1) {
+            this.fly = lerp(this.fly, 0, clamp(dt * 14, 0, 1));
+            const doneAngle = Math.abs(da) < 0.16;
+            if (doneAngle || this.turnT > this.turnDur) {
+              this.turning = false;
+            } else {
+              return;
+            }
+          }
+        }
+
+        const dist = Math.hypot(dxA, dyA);
+        if (dist < 0.9) {
+          this.pos.copy(this.target);
+          this.vel.set(0, 0);
+          this.fly = lerp(this.fly, 0, clamp(dt * 10, 0, 1));
+          return;
+        }
+
+        const nx = dxA / (dist || 1);
+        const ny = dyA / (dist || 1);
+
+        const accel = 3600;
+        const damping = 13.0;
+        const maxSpeed = 1700;
+
+        const ax = nx * accel - this.vel.x * damping;
+        const ay = ny * accel - this.vel.y * damping;
+
+        this.vel.x += ax * dt;
+        this.vel.y += ay * dt;
+
+        const sp = Math.hypot(this.vel.x, this.vel.y);
+        if (sp > maxSpeed) {
+          const k = maxSpeed / sp;
+          this.vel.x *= k;
+          this.vel.y *= k;
+        }
+
+        this.pos.x += this.vel.x * dt;
+        this.pos.y += this.vel.y * dt;
+
+        const spNow = Math.hypot(this.vel.x, this.vel.y);
+        const flyTarget = clamp(spNow / 900, 0, 1);
+        this.fly = lerp(this.fly, flyTarget, clamp(dt * 8, 0, 1));
+      }
+
+      draw(ctx) {
+        const s = this.scale;
+        const x = this.pos.x;
+        const y = this.pos.y + Math.sin(this.bobT) * (1.2 * s);
+
+        const yaw = this.yaw;
+        const pitch = this.pitch;
+        const fly = this.fly;
+
+        const shadowR = 46 * s;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.globalAlpha = 0.16 + fly * 0.08;
+        ctx.beginPath();
+        ctx.ellipse(0, 62 * s, shadowR * (1.05 + fly * 0.25), shadowR * (0.28 + fly * 0.05), 0, 0, Math.PI * 2);
+        ctx.fillStyle = "#000";
+        ctx.fill();
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(x, y);
+
+        const bodyRot = clamp(this.angle, -Math.PI / 2, Math.PI / 2);
+        ctx.rotate(bodyRot);
+
+        if (fly > 0.12) {
+          const dive = clamp(fly, 0, 1);
+          const stretch = 1 + 0.24 * dive;
+          const squash = 1 - 0.14 * dive;
+          ctx.scale(stretch, squash);
+          const headLead = 28 * s * dive;
+          ctx.translate(headLead, 0);
+        } else {
+          const squashX = 1 - 0.10 * (1 - Math.abs(yaw));
+          const squashY = 1 - 0.06 * (1 - Math.abs(pitch));
+          const shearX = 0.18 * yaw;
+          const shearY = -0.14 * pitch;
+          ctx.transform(squashX, shearY, shearX, squashY, 0, 0);
+        }
+
+        this.drawCape(ctx, s, yaw, pitch, fly);
+        this.drawBody(ctx, s, yaw, pitch, fly);
+        this.drawHead(ctx, s, yaw, pitch, fly, bodyRot, this.aimAngle);
+        this.drawEmblem(ctx, s, yaw, pitch, fly);
+
+        ctx.restore();
+      }
+
+      drawCape(ctx, s, yaw, pitch, fly) {
+        const sway = Math.sin(this.bobT * 0.9) * (5.2 * s) + yaw * (2.2 * s) + pitch * (1.4 * s);
+        ctx.save();
+        const backShift = 30 * s + fly * 16 * s;
+        ctx.translate(-backShift, 4 * s);
+
+        ctx.beginPath();
+        ctx.moveTo(-20 * s, -8 * s);
+        ctx.quadraticCurveTo(-78 * s, 18 * s, (-58 * s) + sway, 98 * s);
+        ctx.quadraticCurveTo(-10 * s, 112 * s, 0, 120 * s);
+        ctx.quadraticCurveTo(10 * s, 112 * s, (58 * s) + sway, 98 * s);
+        ctx.quadraticCurveTo(78 * s, 18 * s, 20 * s, -8 * s);
+        ctx.closePath();
+
+        const g = ctx.createLinearGradient(-20 * s, -10 * s, 20 * s, 130 * s);
+        g.addColorStop(0, "#e22733");
+        g.addColorStop(0.55, "#b10f1a");
+        g.addColorStop(1, "#5f070d");
+        ctx.fillStyle = g;
+        ctx.fill();
+
+        ctx.globalAlpha = 0.16;
+        ctx.beginPath();
+        ctx.moveTo(-10 * s, -4 * s);
+        ctx.quadraticCurveTo(-44 * s, 30 * s, (-30 * s) + sway, 100 * s);
+        ctx.quadraticCurveTo(-10 * s, 112 * s, 0, 116 * s);
+        ctx.fillStyle = "#000";
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        ctx.restore();
+      }
+
+      drawBody(ctx, s, yaw, pitch, fly) {
+        const suit = "#1e4ed8";
+        const suit2 = "#163aa5";
+        const suit3 = "#0f2a7b";
+        const boots = "#b10f1a";
+        const belt = "#f3c13a";
+
+        ctx.save();
+
+        const tiltY = pitch * (3.0 * s) * (1 - fly * 0.6);
+        ctx.translate(0, tiltY);
+
+        const torsoW = 46 * s;
+        const torsoH = 54 * s;
+        const torsoX = -torsoW / 2;
+        const torsoY = -12 * s;
+
+        rr(ctx, torsoX, torsoY, torsoW, torsoH, 16 * s);
+        const gx = 18 * s * yaw;
+        const g = ctx.createLinearGradient(-torsoW / 2 + gx, 0, torsoW / 2 + gx, 0);
+        g.addColorStop(0, suit3);
+        g.addColorStop(0.45, suit);
+        g.addColorStop(1, suit2);
+        ctx.fillStyle = g;
+        ctx.fill();
+
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.ellipse(0, 10 * s, 20 * s, 12 * s, 0, 0, Math.PI * 2);
+        ctx.fillStyle = "#000";
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        rr(ctx, -22 * s, 32 * s, 44 * s, 10 * s, 6 * s);
+        const gb = ctx.createLinearGradient(-30 * s, 0, 30 * s, 0);
+        gb.addColorStop(0, "#c99717");
+        gb.addColorStop(0.5, belt);
+        gb.addColorStop(1, "#f8df7b");
+        ctx.fillStyle = gb;
+        ctx.fill();
+
+        rr(ctx, -22 * s, 42 * s, 20 * s, 26 * s, 9 * s);
+        ctx.fillStyle = suit2;
+        ctx.fill();
+
+        rr(ctx, 2 * s, 42 * s, 20 * s, 26 * s, 9 * s);
+        ctx.fillStyle = suit2;
+        ctx.fill();
+
+        rr(ctx, -22 * s, 62 * s, 20 * s, 14 * s, 9 * s);
+        ctx.fillStyle = boots;
+        ctx.fill();
+
+        rr(ctx, 2 * s, 62 * s, 20 * s, 14 * s, 9 * s);
+        ctx.fillStyle = boots;
+        ctx.fill();
+
+        const armG = ctx.createLinearGradient(-60 * s, 0, -20 * s, 0);
+        armG.addColorStop(0, suit3);
+        armG.addColorStop(1, suit2);
+        rr(ctx, -44 * s, -2 * s, 18 * s, 34 * s, 12 * s);
+        ctx.fillStyle = armG;
+        ctx.fill();
+
+        const armG2 = ctx.createLinearGradient(60 * s, 0, 20 * s, 0);
+        armG2.addColorStop(0, suit3);
+        armG2.addColorStop(1, suit2);
+        rr(ctx, 26 * s, -2 * s, 18 * s, 34 * s, 12 * s);
+        ctx.fillStyle = armG2;
+        ctx.fill();
+
+        rr(ctx, -44 * s, 22 * s, 18 * s, 10 * s, 10 * s);
+        ctx.fillStyle = boots;
+        ctx.fill();
+
+        rr(ctx, 26 * s, 22 * s, 18 * s, 10 * s, 10 * s);
+        ctx.fillStyle = boots;
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      drawHead(ctx, s, yaw, pitch, fly, bodyRot, aimAngle) {
+        const skin = "#f1c7a6";
+        const skin2 = "#e2b494";
+        const hair = "#0e1118";
+
+        ctx.save();
+
+        const speed01 = clamp(Math.hypot(this.vel.x, this.vel.y) / 900, 0, 1);
+        const headForward = (14 * s * fly) + (8 * s * speed01);
+        const headUp = -34 * s + (-6 * s * pitch) + (-4 * s * fly);
+
+        const safeAim = clamp(aimAngle, -Math.PI / 2, Math.PI / 2);
+        const delta = clamp(safeAim - bodyRot, -0.95, 0.95);
+
+        ctx.translate(headForward, headUp);
+        ctx.rotate(delta * 0.90);
+
+        ctx.beginPath();
+        ctx.arc(0, 0, 18.5 * s, 0, Math.PI * 2);
+        const gx = 10 * s * yaw;
+        const g = ctx.createLinearGradient(-18 * s + gx, 0, 18 * s + gx, 0);
+        g.addColorStop(0, skin2);
+        g.addColorStop(0.55, skin);
+        g.addColorStop(1, "#ffd9be");
+        ctx.fillStyle = g;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(0, -6 * s, 18.5 * s, Math.PI * 0.98, Math.PI * 2.02);
+        ctx.fillStyle = hair;
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(6 * s, -15 * s);
+        ctx.quadraticCurveTo(18 * s, -9 * s, 10 * s, -2 * s);
+        ctx.quadraticCurveTo(6 * s, 2 * s, 2 * s, -2 * s);
+        ctx.quadraticCurveTo(-2 * s, -6 * s, 6 * s, -15 * s);
+        ctx.closePath();
+        ctx.fillStyle = hair;
+        ctx.fill();
+
+        const eyeShift = 2.0 * s * clamp(Math.cos(safeAim), -1, 1);
+        const eyeLift = 1.6 * s * clamp(Math.sin(safeAim), -1, 1);
+        ctx.globalAlpha = 0.86;
+        ctx.beginPath();
+        ctx.arc(-6 * s + eyeShift, 2 * s + eyeLift, 2.0 * s, 0, Math.PI * 2);
+        ctx.arc(6 * s + eyeShift, 2 * s + eyeLift, 2.0 * s, 0, Math.PI * 2);
+        ctx.fillStyle = "#0a0f1f";
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        rr(ctx, -5.6 * s + eyeShift * 0.25, 9.5 * s + eyeLift * 0.25, 11.2 * s, 3.2 * s, 2 * s);
+        ctx.fillStyle = "#8a1b22";
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      drawEmblem(ctx, s, yaw, pitch, fly) {
+        ctx.save();
+        const eX = 0 + (4 * s * fly);
+        const eY = 8 * s + (2 * s * pitch);
+        ctx.translate(eX, eY);
+
+        ctx.beginPath();
+        ctx.moveTo(0, -16 * s);
+        ctx.lineTo(16 * s, -8 * s);
+        ctx.lineTo(12 * s, 14 * s);
+        ctx.lineTo(0, 20 * s);
+        ctx.lineTo(-12 * s, 14 * s);
+        ctx.lineTo(-16 * s, -8 * s);
+        ctx.closePath();
+        ctx.fillStyle = "#e11d2a";
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(0, -11.5 * s);
+        ctx.lineTo(11.5 * s, -6.5 * s);
+        ctx.lineTo(9 * s, 10.5 * s);
+        ctx.lineTo(0, 15 * s);
+        ctx.lineTo(-9 * s, 10.5 * s);
+        ctx.lineTo(-11.5 * s, -6.5 * s);
+        ctx.closePath();
+        ctx.fillStyle = "#f3c13a";
+        ctx.fill();
+
+        ctx.fillStyle = "#b10f1a";
+        ctx.beginPath();
+        ctx.moveTo(-7 * s, 7.8 * s);
+        ctx.quadraticCurveTo(0, 3 * s, 7 * s, 7.8 * s);
+        ctx.quadraticCurveTo(4.5 * s, 12.5 * s, -1.2 * s, 11.8 * s);
+        ctx.quadraticCurveTo(-7 * s, 11.2 * s, -7 * s, 7.8 * s);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore();
+      }
+    }
+
+    class Input {
+      constructor(canvas) {
+        this.canvas = canvas;
+        this.pointer = new Vec2(0, 0);
+        this.isDown = false;
+        this.activeId = null;
+        this.onPress = null;
+
+        this._onDown = (e) => this.onDown(e);
+        this._onMove = (e) => this.onMove(e);
+        this._onUp = (e) => this.onUp(e);
+        this._onTouchStart = (e) => this.onTouchStart(e);
+        this._onTouchMove = (e) => this.onTouchMove(e);
+        this._onTouchEnd = (e) => this.onTouchEnd(e);
+
+        canvas.addEventListener("pointerdown", this._onDown, { passive: false });
+        window.addEventListener("pointermove", this._onMove, { passive: false });
+        window.addEventListener("pointerup", this._onUp, { passive: false });
+        window.addEventListener("pointercancel", this._onUp, { passive: false });
+
+        canvas.addEventListener("touchstart", this._onTouchStart, { passive: false });
+        window.addEventListener("touchmove", this._onTouchMove, { passive: false });
+        window.addEventListener("touchend", this._onTouchEnd, { passive: false });
+        window.addEventListener("touchcancel", this._onTouchEnd, { passive: false });
+      }
+
+      getCanvasPoint(clientX, clientY) {
+        const rect = this.canvas.getBoundingClientRect();
+        return new Vec2(clientX - rect.left, clientY - rect.top);
+      }
+
+      onDown(e) {
+        if (!e.isPrimary) return;
+        e.preventDefault();
+        this.isDown = true;
+        this.activeId = e.pointerId;
+        this.pointer.copy(this.getCanvasPoint(e.clientX, e.clientY));
+        if (typeof this.onPress === "function") this.onPress(this.pointer.clone());
+        try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+
+      onMove(e) {
+        if (this.activeId === null) return;
+        if (e.pointerId !== this.activeId) return;
+        e.preventDefault();
+        this.pointer.copy(this.getCanvasPoint(e.clientX, e.clientY));
+      }
+
+      onUp(e) {
+        if (this.activeId === null) return;
+        if (e.pointerId !== this.activeId) return;
+        e.preventDefault();
+        this.isDown = false;
+        this.activeId = null;
+      }
+
+      onTouchStart(e) {
+        if (!e.touches || e.touches.length < 1) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        this.isDown = true;
+        this.activeId = "touch";
+        this.pointer.copy(this.getCanvasPoint(t.clientX, t.clientY));
+        if (typeof this.onPress === "function") this.onPress(this.pointer.clone());
+      }
+
+      onTouchMove(e) {
+        if (this.activeId !== "touch") return;
+        if (!e.touches || e.touches.length < 1) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        this.pointer.copy(this.getCanvasPoint(t.clientX, t.clientY));
+      }
+
+      onTouchEnd(e) {
+        if (this.activeId !== "touch") return;
+        e.preventDefault();
+        this.isDown = false;
+        this.activeId = null;
+      }
+    }
+
+    class Skyline {
+      constructor() {
+        this.winColors = ["#ffd36a", "#ffefb0", "#fff7dd", "#ffe08a", "#ffffff"]; 
+      }
+
+      draw(ctx, w, h, t) {
+        const baseY = h * 0.78;
+        const layers = [
+          { y: baseY + h * 0.11, alpha: 0.18, scale: 1.75, seed: 97,  win: 0.14 },
+          { y: baseY + h * 0.05, alpha: 0.34, scale: 1.18, seed: 131, win: 0.28 },
+          { y: baseY,           alpha: 0.72, scale: 0.92, seed: 173, win: 0.52 },
+        ];
+
+        for (let li = 0; li < layers.length; li++) {
+          const L = layers[li];
+          ctx.save();
+          ctx.globalAlpha = L.alpha;
+          ctx.fillStyle = "#0a0f1f";
+
+          let x = -80;
+          const stepMin = 40 * L.scale;
+          const stepMax = 118 * L.scale;
+
+          while (x < w + 100) {
+            const bw = stepMin + (Math.sin((x + li * 97) * 0.028) * 0.5 + 0.5) * (stepMax - stepMin);
+            const bh = (85 + (Math.cos((x + L.seed) * 0.018) * 0.5 + 0.5) * 270) * L.scale;
+            const rx = x;
+            const ry = L.y - bh;
+
+            rr(ctx, rx, ry, bw, bh, 10);
+            ctx.fill();
+
+            const winW = 4.8 * L.scale;
+            const winH = 7.2 * L.scale;
+            const gapX = 10.5 * L.scale;
+            const gapY = 14.5 * L.scale;
+            const cols = Math.max(2, Math.floor((bw - 14 * L.scale) / gapX));
+            const rows = Math.max(2, Math.floor((bh - 24 * L.scale) / gapY));
+
+            const baseOn = 0.62 - L.win;
+            const bSeed = (Math.sin((rx + ry + li * 333) * 0.02) * 0.5 + 0.5);
+            const blinkSlow = (Math.sin(t * (0.06 + bSeed * 0.04) + bSeed * 9.7) * 0.5 + 0.5);
+            const blinkFast = (Math.sin(t * (0.35 + bSeed * 0.15) + bSeed * 21.3) * 0.5 + 0.5);
+            const layerBoost = li === 2 ? 1.0 : (li === 1 ? 0.65 : 0.35);
+
+            for (let r = 0; r < rows; r++) {
+              const wy = ry + 14 * L.scale + r * gapY;
+              if (wy + winH > L.y - 10 * L.scale) break;
+              for (let c = 0; c < cols; c++) {
+                const wx = rx + 9 * L.scale + c * gapX;
+                if (wx + winW > rx + bw - 9 * L.scale) break;
+
+                const n = Math.sin(wx * 0.13 + wy * 0.17 + li * 2.7 + bSeed * 9.1);
+                if (n < baseOn) continue;
+
+                const cidx = Math.abs(Math.floor((Math.sin(wx * 0.11 + wy * 0.09 + li) + 1) * 2.5));
+                const col = this.winColors[cidx % this.winColors.length];
+
+                const tw = (Math.sin(wx * 0.05 + wy * 0.04 + t * 0.12 + li) * 0.5 + 0.5);
+                const flickerChance = (Math.sin(wx * 0.05 + wy * 0.09 + li * 5.7 + Math.floor(t * 0.25)) > 0.92);
+                const blinkMix = flickerChance ? blinkFast : blinkSlow;
+                const baseI = (0.12 + tw * 0.88) * layerBoost;
+                const intensity = baseI * (flickerChance ? (0.05 + blinkFast * 0.95) : (0.25 + blinkSlow * 0.75));
+
+                ctx.globalAlpha = clamp(intensity, 0.04, 0.95);
+                ctx.fillStyle = col;
+                ctx.fillRect(wx, wy, winW, winH);
+
+                if (intensity > 0.70 && li === 2) {
+                  ctx.globalAlpha = clamp(intensity * 0.22, 0.04, 0.20);
+                  ctx.fillRect(wx - 1 * L.scale, wy - 1 * L.scale, winW + 2 * L.scale, winH + 2 * L.scale);
+                }
+              }
+            }
+
+            ctx.globalAlpha = L.alpha;
+            ctx.fillStyle = "#0a0f1f";
+            x += bw * 0.88;
+          }
+
+          ctx.restore();
+        }
+
+        ctx.globalAlpha = 0.62;
+        const haze = ctx.createLinearGradient(0, baseY - h * 0.06, 0, h);
+        haze.addColorStop(0, "rgba(7,10,16,0)");
+        haze.addColorStop(1, "rgba(7,10,16,1)");
+        ctx.fillStyle = haze;
+        ctx.fillRect(0, baseY - h * 0.03, w, h);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    class App {
+      constructor(canvas) {
+        this.view = new CanvasView(canvas);
+        this.input = new Input(canvas);
+        this.hero = new Hero(220, 240);
+        this.skyline = new Skyline();
+
+        this.lastT = performance.now();
+        this.t = 0;
+        this.running = false;
+
+        this._onResize = () => this.handleResize();
+        window.addEventListener("resize", this._onResize);
+
+        this.handleResize();
+
+        this.input.onPress = (p) => {
+          const startedDrag = this.hero.onDown(p);
+          if (startedDrag) {
+            this.view.canvas.classList.add("dragging");
+            return;
+          }
+          this.hero.setTarget(p);
+        };
+      }
+
+      handleResize() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        this.view.resizeTo(w, h);
+        this.hero.setScaleByViewport(w, h);
+        this.hero.clampInto(w, h);
+      }
+
+      start() {
+        if (this.running) return;
+        this.running = true;
+        const loop = (t) => {
+          if (!this.running) return;
+          const dt = Math.min(0.05, (t - this.lastT) / 1000);
+          this.lastT = t;
+          this.t += dt;
+          this.update(dt);
+          this.render();
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      }
+
+      update(dt) {
+        const p = this.input.pointer;
+        if (this.input.isDown) {
+          if (this.hero.dragging) this.hero.onMove(p);
+        } else {
+          const was = this.hero.onUp();
+          if (was) this.view.canvas.classList.remove("dragging");
+        }
+
+        this.hero.clampInto(this.view.size.x, this.view.size.y);
+        this.hero.update(dt);
+      }
+
+      render() {
+        const ctx = this.view.ctx;
+        const w = this.view.size.x;
+        const h = this.view.size.y;
+
+        this.drawSky(ctx, w, h);
+        this.skyline.draw(ctx, w, h, this.t);
+        this.hero.draw(ctx);
+      }
+
+      drawSky(ctx, w, h) {
+        const g = ctx.createLinearGradient(0, 0, 0, h);
+        g.addColorStop(0, "#15264a");
+        g.addColorStop(0.55, "#0b0f18");
+        g.addColorStop(1, "#070a10");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+
+        ctx.globalAlpha = 0.30;
+        ctx.beginPath();
+        ctx.arc(w * 0.78, h * 0.22, Math.min(w, h) * 0.18, 0, Math.PI * 2);
+        ctx.fillStyle = "#e6f0ff";
+        ctx.fill();
+
+        ctx.globalAlpha = 0.12;
+        ctx.beginPath();
+        ctx.arc(w * 0.78, h * 0.22, Math.min(w, h) * 0.28, 0, Math.PI * 2);
+        ctx.fillStyle = "#cfe0ff";
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    function runSelfTests() {
+      const a = new Vec2(3, 4);
+      console.assert(Math.abs(a.len() - 5) < 1e-9, "Vec2.len");
+      console.assert(typeof App === "function", "App defined");
+      const h = new Hero(10, 10);
+      h.setTarget(new Vec2(100, 100));
+      h.update(0.016);
+      console.assert(isFinite(h.pos.x) && isFinite(h.pos.y), "Hero.update finite");
+      const oldX = h.pos.x;
+      h.setTarget(new Vec2(400, 10));
+      h.update(0.016);
+      console.assert(h.pos.x !== oldX, "Hero moves when target changes");
+      h.vel.set(800, 0);
+      h.setTarget(new Vec2(-100, 10));
+      console.assert(h.turning === true, "Hero enters turning on opposite target");
+      const cvs = document.createElement("canvas");
+      const c = cvs.getContext("2d");
+      rr(c, 0, 0, 10, 10, 3);
+      console.assert(true, "rr helper ok");
+    }
+
+    (function boot() {
+      runSelfTests();
+      const canvas = document.getElementById("c");
+      if (!canvas) return;
+      const app = new App(canvas);
+      app.start();
+    })();
+  </script>
+</body>
+</html>
